@@ -10,21 +10,52 @@ import requests
 from .config import AUDIO_DIR, FREYA_API_KEY, FREYA_API_URL, TRANSCRIPT_DIR
 
 
+# Cloudflare blocks the default `python-requests/X.Y` UA on tr-app.freyavoice.ai
+# with a 1010 challenge. Send a plausible browser UA on every request.
+_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
 def _headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {FREYA_API_KEY}"}
+    return {
+        "Authorization": f"Bearer {FREYA_API_KEY}",
+        "User-Agent": _UA,
+    }
 
 
 def list_recent_calls(limit: int) -> list[dict[str, Any]]:
-    """Return the most recent `limit` calls, sorted by startedAt desc."""
-    r = requests.get(
-        f"{FREYA_API_URL}/api/v2/calls",
-        headers=_headers(),
-        params={"limit": limit, "sortBy": "startedAt", "sortOrder": "desc"},
-        timeout=30,
-    )
-    r.raise_for_status()
-    data = r.json()
-    return data.get("calls") or data.get("data", {}).get("calls") or []
+    """Return the most recent `limit` calls, sorted by startedAt desc.
+
+    Tries `/api/v2/calls` (plural, app.freyavoice.ai) and falls back to
+    `/api/v2/call` (singular, tr-app.freyavoice.ai).
+    """
+    limit = min(limit, 100)
+    params = {"limit": limit, "sortBy": "startedAt", "sortOrder": "desc"}
+    last_resp = None
+    for path in ("/api/v2/calls", "/api/v2/call"):
+        r = requests.get(
+            f"{FREYA_API_URL}{path}",
+            headers=_headers(),
+            params=params,
+            timeout=30,
+        )
+        last_resp = r
+        if r.status_code == 200:
+            data = r.json()
+            calls = (
+                data.get("calls")
+                or data.get("data", {}).get("calls")
+                or data.get("data", {}).get("result", {}).get("calls")
+                or []
+            )
+            if calls:
+                return calls
+    if last_resp is not None:
+        last_resp.raise_for_status()
+    return []
 
 
 def get_call_detail(call_id: str) -> dict[str, Any]:
@@ -36,22 +67,23 @@ def get_call_detail(call_id: str) -> dict[str, Any]:
     )
     r.raise_for_status()
     body = r.json()
-    return body.get("call") or body
-
-
-def download_recording(call_id: str) -> Path | None:
-    """Download the call's MP3. Returns path on success, None if no recording."""
-    path = AUDIO_DIR / f"{call_id}.mp3"
-    r = requests.get(
-        f"{FREYA_API_URL}/api/v2/call/{call_id}/recording",
-        headers=_headers(),
-        timeout=120,
-        stream=True,
+    return (
+        body.get("call")
+        or body.get("data", {}).get("call")
+        or body.get("data", {}).get("result", {}).get("call")
+        or body
     )
+
+
+def _try_download(url: str) -> bytes | None:
+    """GET a recording URL. Returns body on success, None when the API returns
+    its 200-but-empty / 404-with-JSON 'recording not found' shape.
+    """
+    r = requests.get(url, headers=_headers(), timeout=120)
     if r.status_code != 200:
         return None
     content = r.content
-    # The API returns a 200 with a tiny JSON error body when there's no recording.
+    # API sometimes returns 200 with a tiny JSON error body; treat that as missing.
     if len(content) < 10_000:
         try:
             err = json.loads(content)
@@ -59,8 +91,36 @@ def download_recording(call_id: str) -> Path | None:
                 return None
         except (json.JSONDecodeError, ValueError):
             pass
-    path.write_bytes(content)
-    return path
+    return content
+
+
+def download_recording(call_id: str) -> Path | None:
+    """Download the call's audio recording.
+
+    Tries three variants in order, since different deployments store audio
+    differently:
+
+    1. Plain `/recording` - returns a single mixed MP3 (app.freyavoice.ai).
+    2. `?track=user` - per-track WAV (tr-app.freyavoice.ai layout).
+    3. `?track=assistant` - assistant-only WAV (last resort).
+
+    Returns the local path on success, None when no recording is available
+    in any variant.
+    """
+    base_url = f"{FREYA_API_URL}/api/v2/call/{call_id}/recording"
+    attempts = [
+        ("", ".mp3"),
+        ("?track=user", ".wav"),
+        ("?track=assistant", ".wav"),
+    ]
+    for query, ext in attempts:
+        body = _try_download(base_url + query)
+        if body is None:
+            continue
+        path = AUDIO_DIR / f"{call_id}{ext}"
+        path.write_bytes(body)
+        return path
+    return None
 
 
 def save_transcript(call_id: str, call: dict[str, Any]) -> str:

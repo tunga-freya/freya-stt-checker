@@ -39,7 +39,17 @@ def analyze(audio_path: Path, transcript: str) -> list[dict[str, Any]]:
     if not transcript.strip():
         return []
 
-    audio_file = genai.upload_file(path=str(audio_path), mime_type="audio/mp3")
+    # Auto-detect mime type from extension. tr-app returns .wav per-track,
+    # app.freyavoice.ai returns .mp3 mixed.
+    suffix = audio_path.suffix.lower()
+    mime = {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mp3",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+    }.get(suffix, "audio/mp3")
+    audio_file = genai.upload_file(path=str(audio_path), mime_type=mime)
     while audio_file.state.name == "PROCESSING":
         time.sleep(1)
         audio_file = genai.get_file(audio_file.name)
